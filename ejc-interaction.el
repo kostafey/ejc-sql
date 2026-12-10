@@ -37,6 +37,13 @@
                :doc "Define ejc-sql.connect/db var."
                :httpd-starter 'ejc-httpd-start)
 
+(clomacs-defun ejc-watch-emacs
+               watch-emacs!
+               :lib-name "ejc-sql"
+               :namespace ejc-sql.watchdog
+               :doc "Make the JVM exit along with its parent process, when
+the Emacs with the given PID started it, so it doesn't outlive Emacs.")
+
 (clomacs-defun ejc-add-classpath
                add-classpath
                :lib-name "ejc-sql"
@@ -96,6 +103,7 @@ resolved from `:dependencies' or `:classpath' and its `:classname'.")
   "Load the JDBC driver of CONN-STRUCT and make it the current database.
 CONNECTION-NAME, the name of the connection, makes it available to the
 ejc-sql MCP server too."
+  (ejc-watch-emacs (emacs-pid))
   (ejc-load-driver conn-struct)
   (ejc-sql-set-db conn-struct connection-name
                   (expand-file-name ejc-mcp-config-file)))

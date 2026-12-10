@@ -27,4 +27,5 @@
                        ejc-sql.deps-resolver/load-driver!
                        ejc-sql.mcp-http/connected!
                        ejc-sql.mcp-http/run-standalone
-                       ejc-sql.mcp-http/status}}}}
+                       ejc-sql.mcp-http/status
+                       ejc-sql.watchdog/watch-emacs!}}}}

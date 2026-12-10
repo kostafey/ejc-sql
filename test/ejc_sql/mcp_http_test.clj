@@ -5,7 +5,8 @@
             [clojure.test :refer :all]
             [ejc-sql.connect :as c]
             [ejc-sql.mcp :as mcp]
-            [ejc-sql.mcp-http :as http])
+            [ejc-sql.mcp-http :as http]
+            [ejc-sql.process :as process])
   (:import [java.net URI]
            [java.net.http HttpClient HttpRequest HttpRequest$BodyPublishers
             HttpResponse$BodyHandlers]))
@@ -228,6 +229,21 @@
       (http/stop!)
       (is (not (http/running?))))))
 
+(deftest port-owner-test
+  (testing "An ejc-sql MCP server tells its PID, with or without a token."
+    (let [port (http/start! {:port 0})]
+      (is (= {:pid (process/pid)} (http/port-owner port)))
+      (spit config-file "{:token \"abc\"}")
+      (is (= {:pid (process/pid)} (http/port-owner port)))
+      (http/stop!)))
+  (testing "Something else, or nothing."
+    (with-open [socket (java.net.ServerSocket. 0 1 (java.net.InetAddress/getByName
+                                                    http/host))]
+      (let [port (.getLocalPort socket)]
+        (is (nil? (http/port-owner port)))
+        (.close socket)
+        (is (nil? (http/port-owner port)))))))
+
 (deftest set-db-test
   (testing "Without a name nothing is registered or started."
     (is (= h2-db (c/set-db h2-db)))
@@ -261,9 +277,19 @@
     (is (s/starts-with? (last @reports) "ejc-sql MCP server is not started: Malformed"))
     (spit config-file "{}")
     (with-redefs [http/start! (fn [_] (throw (java.net.BindException.
-                                              "Address already in use")))]
+                                              "Address already in use")))
+                  http/port-owner (constantly nil)]
       (is (= h2-db (c/set-db h2-db "fifth"))))
     (is (= (format "ejc-sql MCP server can't listen on 127.0.0.1:%d: Address already in use"
+                   http/default-port)
+           (last @reports)))
+    (with-redefs [http/start! (fn [_] (throw (java.net.BindException.
+                                              "Address already in use")))
+                  http/port-owner (constantly {:pid 42})]
+      (is (= h2-db (c/set-db h2-db "fifth"))))
+    (is (= (format (str "ejc-sql MCP server can't listen on 127.0.0.1:%d: "
+                        "another ejc-sql MCP server listens there (process 42), "
+                        "the agents get the connections of that one")
                    http/default-port)
            (last @reports)))
     (let [err (java.io.StringWriter.)]

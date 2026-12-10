@@ -25,10 +25,12 @@
   (:require [clojure.data.json :as json]
             [clojure.string :as s]
             [clomacs :refer [clomacs-defn]]
-            [ejc-sql.mcp :as mcp])
+            [ejc-sql.mcp :as mcp]
+            [ejc-sql.process :as process])
   (:import [com.sun.net.httpserver HttpExchange HttpHandler HttpServer]
-           [java.io InputStream]
-           [java.net BindException InetAddress InetSocketAddress URI]
+           [java.io InputStream OutputStream]
+           [java.net BindException HttpURLConnection InetAddress
+            InetSocketAddress URI]
            [java.nio.charset StandardCharsets]
            [java.security MessageDigest]
            [java.util.concurrent ExecutorService Executors ThreadFactory]))
@@ -42,6 +44,11 @@
   "/mcp")
 
 (def default-port 8765)
+
+(def pid-header
+  "The response header with the PID of the server's JVM, sent with every
+  response: a server that can't listen tells by it who took the port."
+  "Ejc-Sql-Pid")
 
 (def max-body-size
   "The largest request body accepted, in bytes."
@@ -158,12 +165,13 @@
    :body (read-body exchange)})
 
 (defn- respond!
-  "Send the response, as `handle-request` returns it, through `exchange`."
+  "Send the response, as `handle-request` returns it, through `exchange`,
+  `pid-header` added."
   [^HttpExchange exchange {:keys [status headers body]}]
   (let [^bytes bytes (when (seq body)
                        (.getBytes ^String body StandardCharsets/UTF_8))
         response-headers (.getResponseHeaders exchange)]
-    (doseq [[k v] headers]
+    (doseq [[k v] (assoc headers pid-header (str (process/pid)))]
       (.set response-headers k v))
     (.sendResponseHeaders exchange status (if bytes (alength bytes) -1))
     (when bytes
@@ -251,6 +259,58 @@
    :connections (vec (mcp/connection-names))
    :requests @request-count})
 
+(defn port-owner
+  "Ask what listens on `host`:`port` with the MCP `initialize`, no token
+  sent: it may be something else. An ejc-sql MCP server is {:pid n}, with
+  :pid nil when it's older than `pid-header`, which only a server with no
+  token can tell. Anything else, or nothing, is nil."
+  [port]
+  (try
+    (let [^HttpURLConnection connection
+          (.openConnection (.toURL (URI. (format "http://%s:%d%s"
+                                                 host port endpoint))))]
+      (try
+        (doto connection
+          (.setConnectTimeout 1000)
+          (.setReadTimeout 1000)
+          (.setRequestMethod "POST")
+          (.setDoOutput true)
+          (.setRequestProperty "Content-Type" "application/json")
+          (.setRequestProperty "Accept" "application/json"))
+        (with-open [^OutputStream out (.getOutputStream connection)]
+          (.write out (.getBytes
+                       (json/write-str
+                        {:jsonrpc "2.0" :id 1 :method "initialize"
+                         :params {:protocolVersion "2025-06-18"
+                                  :capabilities {}
+                                  :clientInfo {:name "ejc-sql"
+                                               :version "probe"}}})
+                       StandardCharsets/UTF_8)))
+        (let [status (.getResponseCode connection)]
+          (if-let [pid (.getHeaderField connection ^String pid-header)]
+            {:pid (parse-long pid)}
+            (when (and (= 200 status)
+                       (= "ejc-sql"
+                          (get-in (json/read-str
+                                   (slurp (.getInputStream connection)
+                                          :encoding "UTF-8"))
+                                  ["result" "serverInfo" "name"])))
+              {:pid nil})))
+        (finally
+          (.disconnect connection))))
+    (catch Exception _ nil)))
+
+(defn- bind-error
+  "Why the server can't listen on `port`: the `BindException` `e`, or the
+  other ejc-sql MCP server listening there."
+  [port ^BindException e]
+  (format "ejc-sql MCP server can't listen on %s:%d: %s" host port
+          (if-let [{:keys [pid]} (port-owner port)]
+            (str "another ejc-sql MCP server listens there"
+                 (when pid (format " (process %d)" pid))
+                 ", the agents get the connections of that one")
+            (.getMessage e))))
+
 (clomacs-defn emacs-message message
               :doc "Call Emacs `message`.")
 
@@ -288,8 +348,7 @@
             (report! (format "ejc-sql MCP server: http://%s:%d%s"
                              host (start! {:port port}) endpoint))
             (catch BindException e
-              (report! (format "ejc-sql MCP server can't listen on %s:%d: %s"
-                               host port (.getMessage e))))))))
+              (report! (bind-error port e)))))))
     (catch Throwable e
       (report! (str "ejc-sql MCP server is not started: "
                     (or (.getMessage e) e)))))
@@ -327,8 +386,7 @@
                            host (start! {:port port}) endpoint))
           @(promise)
           (catch BindException e
-            (print-error (format "ejc-sql MCP server can't listen on %s:%d: %s"
-                                 host port (.getMessage e)))
+            (print-error (bind-error port e))
             1)))
       (do
         (print-error (format "No %s, the MCP server is turned off."
